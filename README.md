@@ -80,6 +80,17 @@ VLC media player を使って、音声・動画ファイルを MP3 / M4A / MP4(H
   このリポジトリのファイルも Shift-JIS なので、GitHub 上では日本語が文字化けして見えます。
 - **バッチは `&` や `!` を含まないパスのフォルダに置いてください。**
 - 中で PowerShell を `-ExecutionPolicy Bypass` で実行しています。会社の PC などでは、セキュリティソフトに止められることがあります。
+  その場合は、次の「bat / ps1 分離版」を試してください。
+
+## bat / ps1 分離版
+
+[`separate`](separate) フォルダに、バッチと PowerShell スクリプトを分けた版があります。機能と使い方は `vlc_convert.bat`（1ファイル版）と同じです。
+
+1ファイル版は、バッチの中に書いた PowerShell を読み込んで実行する（`iex`）しくみです。この書き方はセキュリティソフトに怪しまれやすいので、分離版では `.ps1` ファイルを普通に実行する（`-File`）形にしています。
+
+- `separate/vlc_convert.bat` と `separate/vlc_convert.ps1` の **2つを同じフォルダに置いて** 使ってください。ドロップ先は `vlc_convert.bat` です。
+- 変換形式などの設定は `vlc_convert.ps1` の中にあります。
+- `vlc_convert.ps1` は **UTF-8（BOM 付き）** で保存しています。編集したら BOM 付きのまま保存してください。BOM なしで保存すると日本語が文字化けします（`vlc_convert.bat` は1ファイル版と同じく Shift-JIS です）。
 
 ## 既知の問題
 
