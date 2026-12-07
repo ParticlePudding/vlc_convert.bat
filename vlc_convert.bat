@@ -111,207 +111,320 @@ $Presets = [ordered]@{
 
 # ============================================================
 #  ここから下は通常は変更不要
+#  （関数の定義が続き、最後の「メイン処理」で順に呼び出します）
 # ============================================================
 
-# ---- VLC の場所を探す ----
-$cands = @($VlcPath)
-foreach ($rk in @("HKLM:\SOFTWARE\VideoLAN\VLC", "HKLM:\SOFTWARE\WOW6432Node\VideoLAN\VLC")) {
-    try {
-        $reg = Get-ItemProperty -LiteralPath $rk -ErrorAction Stop
-        $cands += $reg.'(default)'
-        if ($reg.InstallDir) { $cands += (Join-Path $reg.InstallDir "vlc.exe") }
-    } catch {}
-}
-$cands += "$env:ProgramW6432\VideoLAN\VLC\vlc.exe"
-$cands += "$env:ProgramFiles\VideoLAN\VLC\vlc.exe"
-$cands += "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe"
-$vlc = $cands | Where-Object { $_ -and ($_ -notmatch '^\\VideoLAN') -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-if (-not $vlc) {
-    Write-Host "[エラー] vlc.exe が見つかりません。"
-    Write-Host "このバッチの設定 `$VlcPath に vlc.exe のパスを書いてください。"
-    return
+# ------------------------------------------------------------
+#  VLC の場所を探す
+#  $VlcPath → レジストリ → Program Files の順。見つからなければ $null
+# ------------------------------------------------------------
+function Find-Vlc {
+    $candidates = @($VlcPath)
+
+    foreach ($key in @("HKLM:\SOFTWARE\VideoLAN\VLC", "HKLM:\SOFTWARE\WOW6432Node\VideoLAN\VLC")) {
+        try {
+            $reg = Get-ItemProperty -LiteralPath $key -ErrorAction Stop
+            $candidates += $reg.'(default)'
+            if ($reg.InstallDir) { $candidates += (Join-Path $reg.InstallDir "vlc.exe") }
+        } catch {}
+    }
+
+    $candidates += "$env:ProgramW6432\VideoLAN\VLC\vlc.exe"
+    $candidates += "$env:ProgramFiles\VideoLAN\VLC\vlc.exe"
+    $candidates += "${env:ProgramFiles(x86)}\VideoLAN\VLC\vlc.exe"
+
+    # 環境変数が空だと "\VideoLAN\..." になるので除く
+    $candidates |
+        Where-Object { $_ -and ($_ -notmatch '^\\VideoLAN') -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+        Select-Object -First 1
 }
 
-# ---- ドロップされたパスを取り出す ----
-# エクスプローラーは半角スペースを含むパスだけ "" で囲むため、
-# & を含むパスは cmd に切られ、全角スペースを含むパスは引数が分割される。
-# そこで元のコマンドライン（cmd.exe /c ""バッチのパス" 引数..."）から
-# バッチのパスより後ろを取り出し、半角スペースと "" だけで区切る。
-$raw = "$env:ARGS"
-$cl  = "$env:CMDL"
-$idx = $cl.IndexOf("$env:BATPATH", [StringComparison]::OrdinalIgnoreCase)
-$len = $env:BATPATH.Length
-if ($idx -lt 0) {
-    # 短い名前(8.3形式)などでフルパスが一致しないときは、ファイル名で探す
-    $idx = $cl.IndexOf("\$env:BATNAME", [StringComparison]::OrdinalIgnoreCase)
-    $len = $env:BATNAME.Length + 1
-}
-if ($idx -ge 0) {
-    $rest = $cl.Substring($idx + $len)
+# ------------------------------------------------------------
+#  ドロップされたパスを取り出す
+#
+#  エクスプローラーは半角スペースを含むパスだけ "" で囲むため、
+#  & を含むパスは cmd に切られ、全角スペースを含むパスは引数が分割される。
+#  そこで、バッチが渡してくる元のコマンドライン（環境変数 CMDL）
+#    cmd.exe /c ""<バッチのパス>" 引数..."
+#  から、バッチのパスより後ろを取り出し、半角スペースと "" だけで区切る。
+#  元のコマンドラインにバッチのパスが見つからないとき（コンソールから
+#  実行したときなど）は、バッチの %* （環境変数 ARGS）を使う。
+# ------------------------------------------------------------
+function Get-ArgumentText {
+    $cmdLine = "$env:CMDL"
+
+    $index  = $cmdLine.IndexOf("$env:BATPATH", [StringComparison]::OrdinalIgnoreCase)
+    $length = "$env:BATPATH".Length
+    if ($index -lt 0) {
+        # 短い名前(8.3形式)などでフルパスが一致しないときは、ファイル名で探す
+        $index  = $cmdLine.IndexOf("\$env:BATNAME", [StringComparison]::OrdinalIgnoreCase)
+        $length = "$env:BATNAME".Length + 1
+    }
+    if ($index -lt 0) { return "$env:ARGS" }
+
+    $rest = $cmdLine.Substring($index + $length)
+
     # バッチのパスを閉じる " を除く（パスの直後に来る " は必ずそれ。ファイル名に " は使えない）
     $rest = $rest -replace '^"', ''
+
     # cmd /c ""..." 引数" の外側を閉じる " は、" の数が奇数のときだけ除く
-    if ((($rest.ToCharArray() | Where-Object { $_ -eq '"' }) | Measure-Object).Count % 2 -eq 1) {
+    $quoteCount = ($rest.ToCharArray() | Where-Object { $_ -eq '"' } | Measure-Object).Count
+    if ($quoteCount % 2 -eq 1) {
         $rest = $rest -replace '"\s*$', ''
     }
-    $raw  = $rest
+    return $rest
 }
-# 拡張子が対象か
-function IsMedia([string]$name) {
-    $MediaExts -contains [IO.Path]::GetExtension($name).TrimStart('.').ToLower()
+
+function Get-DroppedPaths {
+    $text = Get-ArgumentText
+    # @( ) で囲むと、1件も無いときに $null ではなく空の配列になる
+    $paths = @(foreach ($m in [regex]::Matches($text, '"([^"]+)"|([^ "]+)')) {
+        if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+    })
+    return $paths
 }
-# このバッチが過去に出力したファイルか（名前_<接尾辞>.<拡張子> / 名前_<接尾辞> (2).<拡張子>）
-# ※ フォルダ単位で集めるときだけ除外する（ファイルを直接ドロップした場合は変換する）
-function IsOutput([string]$name) {
-    foreach ($v in $Presets.Values) {
-        $pat = '_' + [regex]::Escape($v.Suffix) + '( \(\d+\))?\.' + [regex]::Escape($v.Ext) + '$'
-        if ($name -match $pat) { return $true }
+
+# ------------------------------------------------------------
+#  ファイルの判定
+# ------------------------------------------------------------
+
+# 変換対象の拡張子か
+function Test-MediaFile([string]$Name) {
+    $ext = [IO.Path]::GetExtension($Name).TrimStart('.').ToLower()
+    return ($MediaExts -contains $ext)
+}
+
+# このバッチが過去に出力したファイルか
+#   名前_<接尾辞>.<拡張子> / 名前_<接尾辞> (2).<拡張子>
+#   ※ フォルダ単位で集めるときだけ除外する（ファイルを直接ドロップした場合は変換する）
+function Test-ConvertedFile([string]$Name) {
+    foreach ($preset in $Presets.Values) {
+        $pattern = '_' + [regex]::Escape($preset.Suffix) + '( \(\d+\))?\.' + [regex]::Escape($preset.Ext) + '$'
+        if ($Name -match $pattern) { return $true }
     }
     return $false
 }
 
-$dropped = [regex]::Matches($raw, '"([^"]+)"|([^ "]+)') | ForEach-Object {
-    if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value }
+# フォルダ内の変換対象ファイル（フルパス）を名前順で返す
+function Get-MediaFilesIn([string]$Folder, [switch]$Recurse) {
+    # 1本のパイプラインで書く（途中で変数に入れると、0件のとき $null が1件扱いになることがある）
+    return @(Get-ChildItem -LiteralPath $Folder -File -Recurse:$Recurse -ErrorAction SilentlyContinue |
+        Where-Object { (Test-MediaFile $_.Name) -and -not (Test-ConvertedFile $_.Name) } |
+        Sort-Object FullName |
+        ForEach-Object { $_.FullName })
 }
-if (-not $dropped) {
-    # ドロップなしで実行された場合：バッチと同じフォルダのメディアファイルを対象にする
+
+# ------------------------------------------------------------
+#  変換するファイルを決める
+# ------------------------------------------------------------
+
+# ドロップなしで実行されたとき：バッチと同じフォルダのファイルを一覧表示して確認する
+# 変換しないときは空の配列を返す
+function Confirm-FilesInBatchFolder {
     $batDir = [IO.Path]::GetDirectoryName("$env:BATPATH")
-    $here = @(Get-ChildItem -LiteralPath $batDir -File -ErrorAction SilentlyContinue |
-        Where-Object { (IsMedia $_.Name) -and -not (IsOutput $_.Name) } |
-        Sort-Object Name)
-    if ($here.Count -eq 0) {
+    $files = Get-MediaFilesIn $batDir
+
+    if ($files.Count -eq 0) {
         Write-Host "このフォルダに変換できるファイルがありません。"
         Write-Host "  $batDir"
         Write-Host "ファイルやフォルダをこのバッチにドラッグ＆ドロップしても変換できます。"
-        return
+        return @()
     }
-    Write-Host "このフォルダのファイル（$($here.Count) 件）:"
+
+    Write-Host "このフォルダのファイル（$($files.Count) 件）:"
     Write-Host "  $batDir"
-    foreach ($f in $here) { Write-Host "  - $($f.Name)" }
+    foreach ($f in $files) { Write-Host ("  - " + [IO.Path]::GetFileName($f)) }
     Write-Host ""
-    $yn = Read-Host "すべて変換しますか？ (y/N)"
-    if ($yn -notmatch '^[yY]') {
+
+    $answer = Read-Host "すべて変換しますか？ (y/N)"
+    if ($answer -notmatch '^[yY]') {
         Write-Host "中止しました。"
-        return
+        return @()
     }
-    $dropped = @($here | ForEach-Object { $_.FullName })
+    return $files
 }
 
-# フォルダは中のメディアファイル（サブフォルダ含む）に展開する
-# ※ 変換前に一覧を確定させるので、変換で増えたファイルは対象にならない
-$files = New-Object System.Collections.Generic.List[string]
-foreach ($d in $dropped) {
-    # 相対パスを絶対パスに（- で始まる名前が VLC のオプション扱いされるのも防ぐ）
-    try { $d = [IO.Path]::GetFullPath($d) } catch {}
-    if (Test-Path -LiteralPath $d -PathType Container) {
-        $found = @(Get-ChildItem -LiteralPath $d -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { (IsMedia $_.Name) -and -not (IsOutput $_.Name) } |
-            Sort-Object FullName | ForEach-Object { $_.FullName })
-        Write-Host ("フォルダ: {0}（{1} 件）" -f $d, $found.Count)
-        foreach ($f in $found) { $files.Add($f) }
-    } elseif (-not (IsMedia $d)) {
-        Write-Host ("スキップ（対象外の拡張子）: " + [IO.Path]::GetFileName($d))
-    } else {
-        $files.Add($d)
+# ドロップされたパスを、変換するファイルの一覧にする
+#   フォルダ → 中の変換対象ファイル（サブフォルダ含む）に展開
+#   対象外の拡張子 → スキップ
+#   ※ 変換前に一覧を確定させるので、変換で増えたファイルは対象にならない
+function Resolve-TargetFiles([string[]]$Paths) {
+    $files = New-Object System.Collections.Generic.List[string]
+
+    foreach ($path in $Paths) {
+        # 相対パスを絶対パスに（- で始まる名前が VLC のオプション扱いされるのも防ぐ）
+        try { $path = [IO.Path]::GetFullPath($path) } catch {}
+
+        if (Test-Path -LiteralPath $path -PathType Container) {
+            $found = Get-MediaFilesIn $path -Recurse
+            Write-Host ("フォルダ: {0}（{1} 件）" -f $path, $found.Count)
+            foreach ($f in $found) { $files.Add($f) }
+        } elseif (Test-MediaFile $path) {
+            $files.Add($path)
+        } else {
+            Write-Host ("スキップ（対象外の拡張子）: " + [IO.Path]::GetFileName($path))
+        }
     }
-}
-if ($files.Count -eq 0) {
-    Write-Host "変換できるファイルが見つかりませんでした。"
-    return
+    return ,$files
 }
 
-# ---- プリセットを選ぶ ----
-$names = @($Presets.Keys)
-$presetName = $DefaultPreset
-if ($AskEachTime) {
-    Write-Host ""
-    Write-Host ("{0} 件のファイルを変換します。" -f $files.Count)
-    Write-Host "変換形式を選んでください（Enter のみで $DefaultPreset）"
-    for ($i = 0; $i -lt $names.Count; $i++) {
-        Write-Host ("  {0}) {1,-15} {2}" -f ($i + 1), $names[$i], $Presets[$names[$i]].Desc)
-    }
-    $ans = Read-Host "番号"
-    if ($ans -match '^\d+$' -and [int]$ans -ge 1 -and [int]$ans -le $names.Count) {
-        $presetName = $names[[int]$ans - 1]
-    } elseif ($ans -ne "") {
-        Write-Host "番号が正しくないため中止しました。"
-        return
-    }
-}
-if (-not $Presets.Contains($presetName)) {
-    Write-Host "[エラー] プリセット '$presetName' がありません。"
-    return
-}
-$pr = $Presets[$presetName]
-Write-Host ""
-Write-Host ("形式: {0} - {1}" -f $presetName, $pr.Desc)
+# ------------------------------------------------------------
+#  プリセットを選ぶ。中止したときは $null
+# ------------------------------------------------------------
+function Select-Preset([int]$FileCount) {
+    $name = $DefaultPreset
 
-# transcode の指定を組み立てる
-$tc = @()
-if ($pr.Video) { $tc += $pr.Video }
-if ($pr.Audio) { $tc += $pr.Audio }
-$transcode = "#transcode{" + ($tc -join ",") + "}"
-# --no-one-instance : 「1つのインスタンスのみ許可」設定でも、起動中の VLC に横取りされない
-# --no-sout-all     : 音声トラックが複数ある動画でも、選択中のトラックだけを出力（mp3 等が壊れるのを防ぐ）
-$vlcArgs = @("-I", "dummy", "--dummy-quiet", "--no-one-instance", "--no-repeat", "--no-loop", "--no-sout-spu", "--no-sout-all")
-if ($IgnoreVlcConfig) { $vlcArgs += "--ignore-config" }
-if (-not $pr.Video) { $vlcArgs += "--no-sout-video" }
-
-# 出力用の一時フォルダ
-#  VLC の出力先指定 dst='...' は、パスに ' があると壊れるため、
-#  記号のない一時フォルダに書き出してから元のフォルダへ移す（入力は元の場所から直接読む）
-$work = Join-Path $env:TEMP ("vlcconv_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
-New-Item -ItemType Directory -Path $work | Out-Null
-
-$ok = 0; $ng = 0; $n = 0
-try {
-    foreach ($p in $files) {
-        $n++
+    if ($AskEachTime) {
+        $names = @($Presets.Keys)
         Write-Host ""
-        Write-Host ("[{0}/{1}] 変換中: {2}" -f $n, $files.Count, [IO.Path]::GetFileName($p))
-
-        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
-            Write-Host "  → [失敗] ファイルが見つかりません: $p"
-            $ng++; continue
+        Write-Host ("{0} 件のファイルを変換します。" -f $FileCount)
+        Write-Host "変換形式を選んでください（Enter のみで $DefaultPreset）"
+        for ($i = 0; $i -lt $names.Count; $i++) {
+            Write-Host ("  {0}) {1,-15} {2}" -f ($i + 1), $names[$i], $Presets[$names[$i]].Desc)
         }
 
-        $dir  = [IO.Path]::GetDirectoryName($p)
-        $base = [IO.Path]::GetFileNameWithoutExtension($p)
-
-        # 同名ファイルがあれば (2), (3)... を付けて上書きを避ける
-        $outName = "{0}_{1}.{2}" -f $base, $pr.Suffix, $pr.Ext
-        $outPath = [IO.Path]::Combine($dir, $outName)
-        $k = 2
-        while ([IO.File]::Exists($outPath) -or [IO.Directory]::Exists($outPath)) {
-            $outName = "{0}_{1} ({2}).{3}" -f $base, $pr.Suffix, $k, $pr.Ext
-            $outPath = [IO.Path]::Combine($dir, $outName)
-            $k++
-        }
-
-        $tmpOut = [IO.Path]::Combine($work, "out." + $pr.Ext)
-        if ([IO.File]::Exists($tmpOut)) { [IO.File]::Delete($tmpOut) }
-
-        try {
-            $sout = $transcode + ":std{access=file,mux=$($pr.Mux),dst='$tmpOut'}"
-            & $vlc @vlcArgs $p "--sout=$sout" vlc://quit | Out-Null
-
-            if ([IO.File]::Exists($tmpOut) -and ((New-Object IO.FileInfo $tmpOut).Length -gt 0)) {
-                # .NET の Move はワイルドカード解釈をしないので [ ] 入りの名前でも安全
-                [IO.File]::Move($tmpOut, $outPath)
-                Write-Host "  → 出力: $outName"
-                $ok++
-            } else {
-                Write-Host "  → [失敗] VLC で変換できませんでした（対応していない形式・壊れたファイルの可能性）"
-                $ng++
-            }
-        } catch {
-            Write-Host "  → [失敗] $($_.Exception.Message)"
-            $ng++
+        $answer = Read-Host "番号"
+        if ($answer -match '^\d+$' -and [int]$answer -ge 1 -and [int]$answer -le $names.Count) {
+            $name = $names[[int]$answer - 1]
+        } elseif ($answer -ne "") {
+            Write-Host "番号が正しくないため中止しました。"
+            return $null
         }
     }
-} finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+
+    if (-not $Presets.Contains($name)) {
+        Write-Host "[エラー] プリセット '$name' がありません。"
+        return $null
+    }
+    return $name
 }
 
-Write-Host ""
-Write-Host "完了: 成功 $ok 件 / 失敗 $ng 件"
+# ------------------------------------------------------------
+#  VLC に渡す指定を作る
+# ------------------------------------------------------------
+
+# 共通のオプション
+#   --no-one-instance : 「1つのインスタンスのみ許可」設定でも、起動中の VLC に横取りされない
+#   --no-sout-all     : 音声トラックが複数ある動画でも、選択中のトラックだけを出力（mp3 等が壊れるのを防ぐ）
+#   --no-sout-video   : 音声のみのプリセットでは映像を出力しない
+function New-VlcOptions($Preset) {
+    $options = @("-I", "dummy", "--dummy-quiet", "--no-one-instance", "--no-repeat", "--no-loop",
+                 "--no-sout-spu", "--no-sout-all")
+    if ($IgnoreVlcConfig) { $options += "--ignore-config" }
+    if (-not $Preset.Video) { $options += "--no-sout-video" }
+    return $options
+}
+
+# --sout の値（変換方法と出力先）
+function New-SoutChain($Preset, [string]$Destination) {
+    $codecs = @($Preset.Video, $Preset.Audio) | Where-Object { $_ }
+    $transcode = "#transcode{" + ($codecs -join ",") + "}"
+    return $transcode + ":std{access=file,mux=$($Preset.Mux),dst='$Destination'}"
+}
+
+# ------------------------------------------------------------
+#  出力ファイルのパスを決める
+#  元のフォルダに「名前_<接尾辞>.<拡張子>」。同名があれば (2), (3)... を付ける
+# ------------------------------------------------------------
+function Get-OutputPath([string]$Source, $Preset) {
+    $dir  = [IO.Path]::GetDirectoryName($Source)
+    $base = [IO.Path]::GetFileNameWithoutExtension($Source)
+
+    $path = [IO.Path]::Combine($dir, ("{0}_{1}.{2}" -f $base, $Preset.Suffix, $Preset.Ext))
+    $k = 2
+    while ([IO.File]::Exists($path) -or [IO.Directory]::Exists($path)) {
+        $path = [IO.Path]::Combine($dir, ("{0}_{1} ({2}).{3}" -f $base, $Preset.Suffix, $k, $Preset.Ext))
+        $k++
+    }
+    return $path
+}
+
+# ------------------------------------------------------------
+#  1ファイルを変換する。成功なら $true
+#
+#  VLC の出力先指定 dst='...' は、パスに ' があると壊れるため、
+#  記号のない作業フォルダに書き出してから元のフォルダへ移す。
+#  入力は元の場所から直接読む。
+# ------------------------------------------------------------
+function Convert-MediaFile([string]$Source, $Preset, [string]$Vlc, [string]$WorkDir) {
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        Write-Host "  → [失敗] ファイルが見つかりません: $Source"
+        return $false
+    }
+
+    $outPath = Get-OutputPath $Source $Preset
+    $tmpOut  = [IO.Path]::Combine($WorkDir, "out." + $Preset.Ext)
+    if ([IO.File]::Exists($tmpOut)) { [IO.File]::Delete($tmpOut) }
+
+    try {
+        $options = New-VlcOptions $Preset
+        $sout    = New-SoutChain $Preset $tmpOut
+        # | Out-Null を付けると、VLC（GUI アプリ）の終了を待つ
+        & $Vlc @options $Source "--sout=$sout" vlc://quit | Out-Null
+
+        if (-not ([IO.File]::Exists($tmpOut) -and (New-Object IO.FileInfo $tmpOut).Length -gt 0)) {
+            Write-Host "  → [失敗] VLC で変換できませんでした（対応していない形式・壊れたファイルの可能性）"
+            return $false
+        }
+
+        # .NET の Move はワイルドカード解釈をしないので [ ] 入りの名前でも安全
+        [IO.File]::Move($tmpOut, $outPath)
+        Write-Host ("  → 出力: " + [IO.Path]::GetFileName($outPath))
+        return $true
+    } catch {
+        Write-Host "  → [失敗] $($_.Exception.Message)"
+        return $false
+    }
+}
+
+# ------------------------------------------------------------
+#  メイン処理
+# ------------------------------------------------------------
+function Invoke-Main {
+    # 1. VLC を探す
+    $vlc = Find-Vlc
+    if (-not $vlc) {
+        Write-Host "[エラー] vlc.exe が見つかりません。"
+        Write-Host "設定の `$VlcPath に vlc.exe のパスを書いてください。"
+        return
+    }
+
+    # 2. 変換するファイルを決める（ドロップなしならバッチのフォルダから選ぶ）
+    $paths = Get-DroppedPaths
+    if ($paths.Count -eq 0) {
+        $paths = Confirm-FilesInBatchFolder
+        if ($paths.Count -eq 0) { return }
+    }
+    $files = Resolve-TargetFiles $paths
+    if ($files.Count -eq 0) {
+        Write-Host "変換できるファイルが見つかりませんでした。"
+        return
+    }
+
+    # 3. 変換形式を選ぶ
+    $presetName = Select-Preset $files.Count
+    if (-not $presetName) { return }
+    $preset = $Presets[$presetName]
+    Write-Host ""
+    Write-Host ("形式: {0} - {1}" -f $presetName, $preset.Desc)
+
+    # 4. 1ファイルずつ変換する
+    $workDir = Join-Path $env:TEMP ("vlcconv_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Path $workDir | Out-Null
+
+    $ok = 0; $ng = 0
+    try {
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            Write-Host ""
+            Write-Host ("[{0}/{1}] 変換中: {2}" -f ($i + 1), $files.Count, [IO.Path]::GetFileName($files[$i]))
+            if (Convert-MediaFile $files[$i] $preset $vlc $workDir) { $ok++ } else { $ng++ }
+        }
+    } finally {
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Host ""
+    Write-Host "完了: 成功 $ok 件 / 失敗 $ng 件"
+}
+
+Invoke-Main
